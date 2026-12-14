@@ -36,9 +36,10 @@ import {
 } from './services/firebase';
 import { exportHikesToExcel } from './utils/excelExport';
 import {
-  parseGpxXml,
-  calculateCoordsDistanceKm,
   getEffectiveHikeDistanceKm,
+  MAX_GPX_FILE_SIZE_BYTES,
+  MAX_GPX_FILE_SIZE_MB,
+  optimizeGpxForStorage,
 } from './utils/gpxParser';
 import { evaluateMilestonesForParticipant } from './utils/milestonesUtils';
 import { sendMilestoneEmailNotification, downloadMilestoneCardPng } from './utils/milestoneCardGenerator';
@@ -689,17 +690,18 @@ export default function App() {
     const file = e.target.files?.[0];
     if (!file) return;
 
+    if (file.size > MAX_GPX_FILE_SIZE_BYTES) {
+      showToast(
+        `GPX soubor je moc velký (> ${MAX_GPX_FILE_SIZE_MB} MB). Zkuste ho rozdělit nebo zmenšit.`,
+        'error'
+      );
+      e.target.value = '';
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = async (event) => {
       const gpxString = event.target?.result as string;
-      const coords = parseGpxXml(gpxString);
-      if (!coords || coords.length === 0) {
-        showToast('Soubor GPX neobsahuje žádné body trasy.', 'error');
-        return;
-      }
-
-      const distKm = calculateCoordsDistanceKm(coords);
-
       let trackName = file.name.replace(/\.gpx$/i, '');
       const todayIso = new Date().toISOString().slice(0, 10);
       let trackDate = todayIso;
@@ -721,15 +723,25 @@ export default function App() {
         // ignore metadata parse error
       }
 
+      const { gpxData: optimizedGpx, coords, distanceKm } = optimizeGpxForStorage(
+        gpxString,
+        420_000,
+        trackName
+      );
+      if (!coords || coords.length === 0) {
+        showToast('Soubor GPX neobsahuje žádné body trasy.', 'error');
+        return;
+      }
+
       const routePart: RoutePart = {
-        distance: Math.round(distKm * 10) / 10,
+        distance: Math.round(distanceKm * 10) / 10,
         url: '',
         link: '',
         photos: '',
         photosUrl: '',
         video: '',
         youtube: '',
-        gpxData: gpxString,
+        gpxData: optimizedGpx,
         gpxName: file.name,
         coordinates: coords,
       };
@@ -739,7 +751,7 @@ export default function App() {
         name: trackName,
         date: trackDate,
         rawDate: trackDate,
-        distance: distKm.toFixed(1),
+        distance: distanceKm.toFixed(1),
         participants: '',
         routes: [routePart],
         maps: [routePart],

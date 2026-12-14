@@ -25,12 +25,13 @@ import {
 } from 'lucide-react';
 import { PlannedRoute, Coordinate, RoutePart } from '../types';
 import {
-  parseGpxXml,
-  calculateCoordsDistanceKm,
   splitIntoContiguousSegments,
   computeRouteElevationStats,
   computeElevationProfileData,
   getEffectiveHikeDistanceKm,
+  MAX_GPX_FILE_SIZE_BYTES,
+  MAX_GPX_FILE_SIZE_MB,
+  optimizeGpxForStorage,
   ElevationProfileData,
   SlopeCategory,
 } from '../utils/gpxParser';
@@ -188,26 +189,37 @@ export const PlannedRoutesView: React.FC<PlannedRoutesViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    if (file.size > MAX_GPX_FILE_SIZE_BYTES) {
+      setFormError(
+        `GPX soubor je moc velký (> ${MAX_GPX_FILE_SIZE_MB} MB). Zkuste ho rozdělit nebo zmenšit.`
+      );
+      e.target.value = '';
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = (event) => {
       const xmlString = event.target?.result as string;
-      const coords = parseGpxXml(xmlString);
+      const trackName = file.name.replace(/\.gpx$/i, '');
+      const { gpxData: optimizedGpx, coords, distanceKm } = optimizeGpxForStorage(
+        xmlString,
+        420_000,
+        trackName
+      );
       if (!coords || coords.length === 0) {
         setFormError('Vybraný GPX soubor neobsahuje žádné souřadnice trasy.');
         return;
       }
 
-      const distKm = calculateCoordsDistanceKm(coords);
-
-      setGpxData(xmlString);
+      setGpxData(optimizedGpx);
       setGpxName(file.name);
       setGpxCoords(coords);
-      setDistanceInput((Math.round(distKm * 10) / 10).toFixed(1));
+      setDistanceInput((Math.round(distanceKm * 10) / 10).toFixed(1));
       setFormError(null);
 
       // Auto-fill route name from GPX metadata or filename if currently empty
       if (!name.trim()) {
-        let extractedName = file.name.replace(/\.gpx$/i, '');
+        let extractedName = trackName;
         try {
           const xmlDoc = new DOMParser().parseFromString(xmlString, 'text/xml');
           const nameEl = xmlDoc.querySelector('trk > name, metadata > name, name');

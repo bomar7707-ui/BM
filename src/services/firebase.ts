@@ -18,7 +18,11 @@ import {
   Firestore,
 } from 'firebase/firestore';
 import { Hike, HikeActivity, RoutePart, PlannedRoute, ParticipantProfile } from '../types';
-import { resolveGpxVal, calculateCoordsDistanceKm } from '../utils/gpxParser';
+import {
+  resolveGpxVal,
+  calculateCoordsDistanceKm,
+  compactGpxXmlToBudget,
+} from '../utils/gpxParser';
 import { normalizeHikeActivity } from '../components/ActivityBadge';
 import { isEffectivelyOffline } from '../utils/offlineManager';
 
@@ -417,31 +421,47 @@ export async function fetchAllHikes(): Promise<Hike[]> {
   return hikes;
 }
 
+const FIRESTORE_MAX_TOTAL_GPX_BYTES = 760_000;
+
 function serializeRoutesForFirestore(routes?: RoutePart[]) {
-  return (routes || [])
-    .filter(
-      (r) =>
-        (r.distance !== undefined && r.distance !== '' && parseFloat(String(r.distance)) > 0) ||
-        r.link ||
-        r.url ||
-        r.gpxData ||
-        r.photosUrl ||
-        r.photos ||
-        r.youtube ||
-        r.video
-    )
-    .map((r) => {
-      const parsedDist =
-        r.distance !== undefined && r.distance !== '' ? parseFloat(String(r.distance)) : NaN;
-      return {
-        distance: !isNaN(parsedDist) && parsedDist > 0 ? Math.round(parsedDist * 10) / 10 : 0,
-        link: (r.link || r.url || '').trim(),
-        gpxData: r.gpxData || null,
-        gpxName: r.gpxName || '',
-        photosUrl: (r.photosUrl || r.photos || '').trim(),
-        youtube: (r.youtube || r.video || '').trim(),
-      };
-    });
+  const validRoutes = (routes || []).filter(
+    (r) =>
+      (r.distance !== undefined && r.distance !== '' && parseFloat(String(r.distance)) > 0) ||
+      r.link ||
+      r.url ||
+      r.gpxData ||
+      r.photosUrl ||
+      r.photos ||
+      r.youtube ||
+      r.video
+  );
+
+  const gpxRoutesCount = validRoutes.filter((r) => typeof r.gpxData === 'string' && r.gpxData.length > 0).length;
+  const totalRawGpxLen = validRoutes.reduce(
+    (sum, r) => sum + (typeof r.gpxData === 'string' ? r.gpxData.length : 0),
+    0
+  );
+  const perRouteBudget =
+    gpxRoutesCount > 0 && totalRawGpxLen > FIRESTORE_MAX_TOTAL_GPX_BYTES
+      ? Math.max(40_000, Math.floor(FIRESTORE_MAX_TOTAL_GPX_BYTES / gpxRoutesCount))
+      : FIRESTORE_MAX_TOTAL_GPX_BYTES;
+
+  return validRoutes.map((r) => {
+    const parsedDist =
+      r.distance !== undefined && r.distance !== '' ? parseFloat(String(r.distance)) : NaN;
+    const compactedGpx =
+      typeof r.gpxData === 'string' && r.gpxData.length > 0
+        ? compactGpxXmlToBudget(r.gpxData, perRouteBudget)
+        : null;
+    return {
+      distance: !isNaN(parsedDist) && parsedDist > 0 ? Math.round(parsedDist * 10) / 10 : 0,
+      link: (r.link || r.url || '').trim(),
+      gpxData: compactedGpx,
+      gpxName: r.gpxName || '',
+      photosUrl: (r.photosUrl || r.photos || '').trim(),
+      youtube: (r.youtube || r.video || '').trim(),
+    };
+  });
 }
 
 export async function addHike(hikeData: {

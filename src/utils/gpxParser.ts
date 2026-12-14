@@ -549,11 +549,248 @@ export function parseGpxXml(xmlString?: string | null): Coordinate[] {
       });
     }
 
+    if (coords.length === 0) {
+      // Fallback regex parser for huge or slightly non-standard GPX files where DOMParser bails out
+      const ptRegex =
+        /<(?:trkpt|wpt|rtept)\b[^>]*?\blat\s*=\s*["']([^"']+)["'][^>]*?\blon\s*=\s*["']([^"']+)["'][^>]*?(?:\/>|>([\s\S]*?)<\/(?:trkpt|wpt|rtept)>)/gi;
+      let match: RegExpExecArray | null;
+      while ((match = ptRegex.exec(cleanXml)) !== null) {
+        const lat = parseFloat(match[1]);
+        const lon = parseFloat(match[2]);
+        if (!isNaN(lat) && !isNaN(lon)) {
+          const inner = match[3] || '';
+          const eleMatch = /<(?:ele|elevation)\b[^>]*>([^<]+)<\/(?:ele|elevation)>/i.exec(inner);
+          const ele = eleMatch ? parseFloat(eleMatch[1]) : NaN;
+          if (!isNaN(ele)) {
+            coords.push([lat, lon, ele]);
+          } else {
+            coords.push([lat, lon]);
+          }
+        }
+      }
+    }
+
     return coords;
   } catch (e) {
     console.warn('GPX parse error:', e);
     return [];
   }
+}
+
+export const MAX_GPX_FILE_SIZE_MB = 50;
+export const MAX_GPX_FILE_SIZE_BYTES = MAX_GPX_FILE_SIZE_MB * 1024 * 1024;
+
+function getUtf8ByteLength(str: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(str).length;
+  }
+  return str.length * 2;
+}
+
+function escapeXmlText(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+/**
+ * Iterative (stack-based) Ramer-Douglas-Peucker simplification in meters,
+ * incorporating elevation deviation so ridges, peaks, and valleys stay sharp.
+ */
+function simplifyCoordinatesMeters(coords: Coordinate[], toleranceMeters: number): Coordinate[] {
+  const n = coords.length;
+  if (n <= 2 || toleranceMeters <= 0) return coords;
+
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+
+  const tolSq = toleranceMeters * toleranceMeters;
+  const stack: [number, number][] = [[0, n - 1]];
+
+  const METERS_PER_DEG_LAT = 111320;
+
+  while (stack.length > 0) {
+    const [startIdx, endIdx] = stack.pop()!;
+    if (endIdx <= startIdx + 1) continue;
+
+    const a = coords[startIdx];
+    const b = coords[endIdx];
+    const cosLat = Math.cos((((a[0] + b[0]) * 0.5) * Math.PI) / 180);
+    const metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
+
+    const bx = (b[1] - a[1]) * metersPerDegLon;
+    const by = (b[0] - a[0]) * METERS_PER_DEG_LAT;
+    const segLenSq = bx * bx + by * by;
+    const aEle = typeof a[2] === 'number' && !isNaN(a[2]) ? a[2] : null;
+    const bEle = typeof b[2] === 'number' && !isNaN(b[2]) ? b[2] : null;
+
+    let maxDistSq = -1;
+    let maxIdx = -1;
+
+    for (let i = startIdx + 1; i < endIdx; i++) {
+      const p = coords[i];
+      const px = (p[1] - a[1]) * metersPerDegLon;
+      const py = (p[0] - a[0]) * METERS_PER_DEG_LAT;
+
+      let t = 0;
+      if (segLenSq > 1e-6) {
+        t = (px * bx + py * by) / segLenSq;
+        if (t < 0) t = 0;
+        else if (t > 1) t = 1;
+      }
+
+      const dx = px - t * bx;
+      const dy = py - t * by;
+      let distSq = dx * dx + dy * dy;
+
+      // Include elevation deviation (weighted 2x) so elevation profile stays faithful
+      if (aEle !== null && bEle !== null && typeof p[2] === 'number' && !isNaN(p[2])) {
+        const expectedEle = aEle + t * (bEle - aEle);
+        const dz = (p[2] - expectedEle) * 2.0;
+        distSq += dz * dz;
+      }
+
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq;
+        maxIdx = i;
+      }
+    }
+
+    if (maxIdx !== -1 && maxDistSq > tolSq) {
+      keep[maxIdx] = 1;
+      stack.push([startIdx, maxIdx]);
+      stack.push([maxIdx, endIdx]);
+    }
+  }
+
+  const out: Coordinate[] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(coords[i]);
+  }
+  return out;
+}
+
+function downsampleUniform(coords: Coordinate[], maxPoints: number): Coordinate[] {
+  if (coords.length <= maxPoints || maxPoints < 2) return coords;
+  const out: Coordinate[] = [coords[0]];
+  const step = (coords.length - 1) / (maxPoints - 1);
+  for (let i = 1; i < maxPoints - 1; i++) {
+    out.push(coords[Math.round(i * step)]);
+  }
+  out.push(coords[coords.length - 1]);
+  return out;
+}
+
+export function buildCompactGpxXml(coords: Coordinate[], trackName?: string): string {
+  const safeName = trackName ? `<name>${escapeXmlText(trackName)}</name>` : '';
+  const parts: string[] = [
+    `<?xml version="1.0" encoding="UTF-8"?><gpx version="1.1"><trk>${safeName}<trkseg>`,
+  ];
+  for (let i = 0; i < coords.length; i++) {
+    const pt = coords[i];
+    const lat = pt[0].toFixed(5);
+    const lon = pt[1].toFixed(5);
+    if (pt.length >= 3 && typeof pt[2] === 'number' && !isNaN(pt[2])) {
+      parts.push(`<trkpt lat="${lat}" lon="${lon}"><ele>${pt[2].toFixed(1)}</ele></trkpt>`);
+    } else {
+      parts.push(`<trkpt lat="${lat}" lon="${lon}"/>`);
+    }
+  }
+  parts.push('</trkseg></trk></gpx>');
+  return parts.join('');
+}
+
+export interface OptimizedGpxResult {
+  gpxData: string;
+  coords: Coordinate[];
+  originalPointCount: number;
+  distanceKm: number;
+  wasOptimized: boolean;
+}
+
+/**
+ * Parses a GPX XML string, computes exact full-resolution distance, and if the XML
+ * exceeds `maxBytes` (to stay safely under Firebase Firestore's 1 MiB document limit),
+ * strips redundant XML tags/extensions and applies precision-preserving simplification.
+ */
+export function optimizeGpxForStorage(
+  rawXml: string,
+  maxBytes = 420_000,
+  trackName?: string
+): OptimizedGpxResult {
+  const rawCoords = parseGpxXml(rawXml);
+  const distanceKm = calculateCoordsDistanceKm(rawCoords);
+
+  if (rawCoords.length === 0) {
+    return {
+      gpxData: rawXml,
+      coords: [],
+      originalPointCount: 0,
+      distanceKm: 0,
+      wasOptimized: false,
+    };
+  }
+
+  if (getUtf8ByteLength(rawXml) <= maxBytes) {
+    return {
+      gpxData: rawXml,
+      coords: rawCoords,
+      originalPointCount: rawCoords.length,
+      distanceKm,
+      wasOptimized: false,
+    };
+  }
+
+  // Step 1: Strip bloated XML tags/extensions while preserving 100% of track points
+  let candidateCoords = rawCoords;
+  let candidateXml = buildCompactGpxXml(candidateCoords, trackName);
+  if (getUtf8ByteLength(candidateXml) <= maxBytes) {
+    return {
+      gpxData: candidateXml,
+      coords: candidateCoords,
+      originalPointCount: rawCoords.length,
+      distanceKm,
+      wasOptimized: true,
+    };
+  }
+
+  // Step 2: Progressively simplify with elevation-aware Douglas-Peucker until within budget
+  const tolerances = [2, 4, 7, 12, 20, 35, 60, 100];
+  for (const tol of tolerances) {
+    candidateCoords = simplifyCoordinatesMeters(rawCoords, tol);
+    candidateXml = buildCompactGpxXml(candidateCoords, trackName);
+    if (getUtf8ByteLength(candidateXml) <= maxBytes) {
+      return {
+        gpxData: candidateXml,
+        coords: candidateCoords,
+        originalPointCount: rawCoords.length,
+        distanceKm,
+        wasOptimized: true,
+      };
+    }
+  }
+
+  // Step 3: Guaranteed budget cap via uniform downsampling
+  const maxPoints = Math.max(50, Math.floor((maxBytes - 250) / 62));
+  candidateCoords = downsampleUniform(candidateCoords, maxPoints);
+  candidateXml = buildCompactGpxXml(candidateCoords, trackName);
+
+  return {
+    gpxData: candidateXml,
+    coords: candidateCoords,
+    originalPointCount: rawCoords.length,
+    distanceKm,
+    wasOptimized: true,
+  };
+}
+
+export function compactGpxXmlToBudget(xml: string, maxBytes: number): string {
+  if (!xml || getUtf8ByteLength(xml) <= maxBytes) return xml;
+  return optimizeGpxForStorage(xml, maxBytes).gpxData;
 }
 
 export function normalizeCoords(arr: unknown): Coordinate[] {

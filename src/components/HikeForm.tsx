@@ -22,6 +22,9 @@ import {
   parseGpxXml,
   calculateCoordsDistanceKm,
   getSegmentDistanceKm,
+  MAX_GPX_FILE_SIZE_BYTES,
+  MAX_GPX_FILE_SIZE_MB,
+  optimizeGpxForStorage,
 } from '../utils/gpxParser';
 
 interface HikeFormProps {
@@ -227,29 +230,38 @@ export const HikeForm: React.FC<HikeFormProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 2 * 1024 * 1024) {
-      setErrorMsg('GPX soubor je moc velký (> 2 MB). Zkuste ho zmenšit.');
+    if (file.size > MAX_GPX_FILE_SIZE_BYTES) {
+      setErrorMsg(
+        `GPX soubor je moc velký (> ${MAX_GPX_FILE_SIZE_MB} MB). Zkuste ho rozdělit nebo zmenšit.`
+      );
+      e.target.value = '';
       return;
     }
 
+    setErrorMsg(null);
     const reader = new FileReader();
     reader.onload = (event) => {
       const content = event.target?.result as string;
-      const coords = parseGpxXml(content);
-      const calcKm = calculateCoordsDistanceKm(coords);
+      const trackName = file.name.replace(/\.gpx$/i, '');
+      const { gpxData, coords, distanceKm } = optimizeGpxForStorage(content, 420_000, trackName);
+
+      if (!coords || coords.length === 0) {
+        setErrorMsg('Vybraný GPX soubor neobsahuje žádné souřadnice trasy.');
+        return;
+      }
 
       setRoutes((prev) => {
         const next = [...prev];
         const currentDist = next[index].distance;
         const shouldAutoFillDist =
-          (!currentDist || parseFloat(String(currentDist)) <= 0) && calcKm > 0;
+          (!currentDist || parseFloat(String(currentDist)) <= 0) && distanceKm > 0;
 
         next[index] = {
           ...next[index],
           distance: shouldAutoFillDist
-            ? (Math.round(calcKm * 10) / 10).toString()
+            ? (Math.round(distanceKm * 10) / 10).toString()
             : currentDist,
-          gpxData: content,
+          gpxData,
           gpxName: file.name,
           coordinates: coords,
           hasGpx: coords.length > 0,
